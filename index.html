@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14213d">
+<title>Phone Pulse</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%2314213d'/%3E%3Cpolyline points='4,17 11,17 14,9 18,24 21,17 28,17' fill='none' stroke='%23e74c3c' stroke-width='2.5'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="dot"></span>Phone Pulse</div>
+  <div id="engine-pill" class="pill">Engine: loading…</div>
+</header>
+
+<main>
+  <!-- ============ START ============ -->
+  <section id="screen-start" class="screen active">
+    <h1>Measure your pulse with the phone camera</h1>
+    <ol class="steps">
+      <li>Sit down and rest for a minute. Rest your hand on a table.</li>
+      <li>Cover the <b>back camera and the flash</b> fully with your index fingertip. Press gently, don't squeeze.</li>
+      <li>Keep still and breathe normally until the timer ends.</li>
+    </ol>
+
+    <div class="row">
+      <label for="sel-duration">Length</label>
+      <select id="sel-duration">
+        <option value="30">30 s</option>
+        <option value="60" selected>1 min</option>
+        <option value="120">2 min</option>
+        <option value="180">3 min</option>
+        <option value="300">5 min</option>
+      </select>
+    </div>
+    <details class="advanced">
+      <summary>Camera settings</summary>
+      <div class="row">
+        <label for="sel-fps">Frame rate</label>
+        <select id="sel-fps">
+          <option value="30" selected>30 fps (recommended)</option>
+          <option value="60">60 fps (if your phone allows)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="sel-camera">Camera</label>
+        <select id="sel-camera"><option value="">Back camera (default)</option></select>
+      </div>
+      <p class="small muted">Other back cameras appear here after the first recording. Use the one next to the flash.</p>
+    </details>
+
+    <button id="btn-start" class="btn primary big">Start</button>
+    <p id="err-start" class="error" hidden></p>
+
+    <div class="divider"><span>or</span></div>
+    <button id="btn-file" class="btn ghost">Analyse a video from the gallery</button>
+    <input id="file-input" type="file" accept="video/*" hidden>
+    <p class="small muted">The video plays once at normal speed while it is measured.</p>
+  </section>
+
+  <!-- ============ RECORD ============ -->
+  <section id="screen-record" class="screen">
+    <div class="rec-top">
+      <video id="preview" playsinline muted></video>
+      <div class="rec-info">
+        <div id="rec-phase" class="phase">Starting camera…</div>
+        <div id="rec-timer" class="timer">--</div>
+        <div id="rec-hr" class="live-hr"></div>
+      </div>
+    </div>
+    <canvas id="live-canvas" class="live"></canvas>
+    <div id="rec-progress" class="progress" hidden><div></div></div>
+    <p id="rec-hint" class="hint">Cover the back camera and flash with your fingertip.</p>
+    <div class="badges">
+      <span id="badge-torch" class="badge">Flash: –</span>
+      <span id="badge-fps" class="badge">– fps</span>
+      <span id="badge-lock" class="badge">Exposure: auto</span>
+    </div>
+    <div class="buttons">
+      <button id="btn-rec-now" class="btn">Start now</button>
+      <button id="btn-rec-stop" class="btn" hidden>Stop &amp; analyse</button>
+      <button id="btn-rec-cancel" class="btn ghost">Cancel</button>
+    </div>
+  </section>
+
+  <!-- ============ BUSY ============ -->
+  <section id="screen-busy" class="screen">
+    <div class="spinner"></div>
+    <p id="busy-text" class="center">Analysing…</p>
+  </section>
+
+  <!-- ============ RESULTS ============ -->
+  <section id="screen-results" class="screen">
+    <div id="res-title" class="res-title"></div>
+    <div id="res-warn"></div>
+    <div id="res-cards" class="cards"></div>
+    <table id="res-table" class="tbl"></table>
+
+    <h2>Pulse trace</h2>
+    <div class="zoom">
+      <span class="small muted">Drag to scroll</span>
+      <span class="spacer"></span>
+      <button data-len="5" class="chip">5 s</button>
+      <button data-len="10" class="chip on">10 s</button>
+      <button data-len="30" class="chip">30 s</button>
+      <button data-len="0" class="chip">All</button>
+    </div>
+    <canvas id="trace-canvas" class="plot trace"></canvas>
+    <canvas id="overview-canvas" class="plot overview"></canvas>
+    <div id="legend" class="legend"></div>
+
+    <h2>Averaged beat</h2>
+    <p id="avg-caption" class="small muted"></p>
+    <canvas id="avg-canvas" class="plot avg"></canvas>
+    <canvas id="sd2-canvas" class="plot sd2"></canvas>
+
+    <h2>Files</h2>
+    <p class="small muted">Same formats as phone_ppg_trace.py. The _raw file holds the per-frame camera values.</p>
+    <div id="downloads" class="downloads"></div>
+    <button id="btn-share" class="btn" hidden>Share files…</button>
+
+    <details class="advanced">
+      <summary>Run details</summary>
+      <table id="res-details" class="tbl small"></table>
+    </details>
+
+    <button id="btn-again" class="btn primary big">Measure again</button>
+  </section>
+</main>
+
+<footer class="foot small muted">
+  Everything runs in your browser; recordings do not leave your phone unless you share the files.
+  For research and wellness use only. Not a medical device.
+</footer>
+
+<script src="app.js?v=1"></script>
+</body>
+</html>
