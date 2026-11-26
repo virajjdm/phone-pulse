@@ -15,6 +15,7 @@ inside Pyodide. Nothing is uploaded anywhere.
 | `worker.js` | loads Pyodide + numpy + scipy and runs the Python analysis off the main thread |
 | `phone_core.py` | browser version of `phone_ppg_trace.main()` (no OpenCV / matplotlib) |
 | `ppg_beats.py` | copy of `D:\phone_pulse\ppg_beats.py`, unchanged |
+| `apps_script.gs` | receiver that stores readings in a Google Sheet + Drive (not uploaded to GitHub) |
 
 ## Put it online (GitHub Pages, free)
 
@@ -28,11 +29,45 @@ inside Pyodide. Nothing is uploaded anywhere.
 
 The repository is public, but it contains only code: recordings stay on each person's phone.
 
+## Saving readings to a Google Sheet (version 2)
+
+Readings (name, local date and time, HR / RMSSD / SDNN for both methods, quality numbers) go to one
+row per reading in a Google Sheet. The raw per-frame file, beat list and averaged beat go to Google Drive,
+in a folder per person. If a phone is offline, the reading stays on the phone and is sent the next time
+the page is opened.
+
+One-time setup (about 10 minutes):
+
+1. Create a new Google Sheet (e.g. "Phone Pulse readings") in the Google account that should hold the data.
+2. In the sheet: **Extensions → Apps Script**. Delete what is there, paste the whole of `apps_script.gs`, click Save.
+3. **Deploy → New deployment** → gear icon → **Web app**.
+   - Execute as: **Me**
+   - Who has access: **Anyone**
+   - Click **Deploy**, then **Authorize access**. Google warns that the app is unverified (it is your own
+     script): **Advanced → Go to … (unsafe) → Allow**.
+4. Copy the **Web app URL** (ends in `/exec`).
+5. In `app.js`, near the top, paste it between the quotes: `const UPLOAD_URL = "https://script.google.com/macros/s/…/exec";`
+6. Upload the changed files to GitHub (see Updating).
+7. Check: open the `/exec` URL in a browser; it should show `{"ok":true,"service":"phone-pulse",…}`.
+   Then take one reading on your phone; a row should appear in the `readings` tab.
+
+If you later change `apps_script.gs`: **Deploy → Manage deployments → edit (pencil) → Version: New version → Deploy**.
+That keeps the same URL. A *new* deployment would get a new URL.
+
+Notes
+- Anyone with the `/exec` URL could post data to the sheet; it is not secret (it is in `app.js`). Fine for a
+  small trial; for a larger study move to a backend with sign-in.
+- Each person enters their name once per phone and browser. Clearing the browser's site data, or using another
+  browser, asks again and creates a new device id.
+- Edit the consent sentence in `index.html` (welcome screen) to name you or Atreya as the organiser.
+
 ## Updating
 
 - Edit the files and upload them again to the repository (same place; GitHub replaces them).
 - If you change `ppg_beats.py` or `phone_core.py`, also raise `APP_VERSION` at the top of
-  `app.js` (e.g. "1" → "2") so phones fetch the new Python files instead of cached ones.
+  `app.js` (e.g. "2" → "3") so phones fetch the new Python files instead of cached ones. When you change
+  `app.js` or `style.css`, also raise the `?v=` numbers in `index.html`.
+- `apps_script.gs` does not need to go to GitHub; it lives in the Google Sheet.
 - If you change `ppg_beats.py` in `D:\phone_pulse`, copy it here too.
 
 ## Using it

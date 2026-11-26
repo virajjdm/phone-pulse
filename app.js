@@ -2,8 +2,11 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "1";
+const APP_VERSION = "2";
 const params = new URLSearchParams(location.search);
+
+// Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
+const UPLOAD_URL = params.get("upload") || "";
 const PYODIDE_URL = params.get("pyodide") || "https://cdn.jsdelivr.net/pyodide/v0.29.5/full/";
 
 const CROP = 0.5;            // same centre crop as phone_ppg_trace.py
@@ -17,6 +20,17 @@ const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const store = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } };
 const load = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+
+function uuid() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  const b = new Uint8Array(16);
+  (window.crypto || {}).getRandomValues ? crypto.getRandomValues(b) : b.forEach((_, i) => { b[i] = Math.random() * 256; });
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+// Name and device id are asked for / created once per phone and kept in this browser.
+const profile = { name: load("pp_name"), device: load("pp_device") };
+if (!profile.device) { profile.device = uuid(); store("pp_device", profile.device); }
 
 function show(id) {
   document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("active", s.id === id));
@@ -433,8 +447,9 @@ function stamp(d) {
 function resetRecording(mode) {
   rec.mode = mode;
   rec.phase = "idle";
-  rec.meta = { app_version: APP_VERSION, recorded_at: new Date().toISOString(), mode,
-    browser: navigator.userAgent };
+  rec.startedAt = new Date();
+  rec.meta = { app_version: APP_VERSION, recorded_at: rec.startedAt.toISOString(), mode,
+    participant: profile.name || "", device_id: profile.device, browser: navigator.userAgent };
   rec.data = null;
   rec.live = newLive();
   rec.goodSince = null;
@@ -566,7 +581,9 @@ async function finish(reason) {
   try {
     await engineReady();
   } catch (e) {
-    renderEngineFailure(e.message, rec.name, rawTextJS(rec.name, times.t, D, meta));
+    const raw = rawTextJS(rec.name, times.t, D, meta);
+    renderEngineFailure(e.message, rec.name, raw);
+    saveReading({ ok: false, error: "analysis engine failed: " + e.message, files: { [rec.name + "_raw.txt"]: raw }, meta });
     return;
   }
   $("busy-text").textContent = "Analysing…";
@@ -577,7 +594,9 @@ async function finish(reason) {
   });
   let res;
   try { res = JSON.parse(json); } catch (e) { res = { ok: false, error: "Unreadable result: " + e.message }; }
+  if (!res.meta) res.meta = meta;
   renderResults(res);
+  saveReading(res);
 }
 
 // ---- start buttons ----
@@ -689,10 +708,142 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 
 function note(cls, text) { return `<div class="note ${cls}">${text}</div>`; }
 
+// The top cards use whichever method (peak-to-peak or foot-to-foot) gives the lower RMSSD.
+function shownMethod(hrv) {
+  const p = { key: "peak", label: "peak-to-peak", h: hrv.peak };
+  const f = { key: "foot", label: "foot-to-foot", h: hrv.foot };
+  const pr = hrv.peak.rmssd_ms, fr = hrv.foot.rmssd_ms;
+  if (pr === null || pr === undefined) return f;
+  if (fr === null || fr === undefined) return p;
+  return pr < fr ? p : f;
+}
+
+function localStamp(d) {
+  const z = (x) => String(x).padStart(2, "0");
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? "+" : "-";
+  return {
+    local: `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`,
+    tz: `${sign}${z(Math.floor(Math.abs(off) / 60))}:${z(Math.abs(off) % 60)}`,
+    hour: d.getHours(),
+    utc: d.toISOString(),
+  };
+}
+
+// ====================================================================
+// Saving readings (sent to the Apps Script receiver; kept on the phone until it succeeds)
+// ====================================================================
+const QUEUE_KEY = "pp_queue";
+let sending = false;
+
+function readQueue() {
+  try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]"); } catch (e) { return []; }
+}
+function writeQueue(q) {
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); return true; } catch (e) { return false; }
+}
+
+function buildPayload(res) {
+  const ts = localStamp(rec.startedAt || new Date());
+  const hrv = res.hrv;
+  const summary = { error: res.ok ? "" : (res.error || "analysis failed") };
+  if (res.ok && hrv) {
+    const sh = shownMethod(hrv);
+    Object.assign(summary, {
+      shown_method: res.valid_segments ? sh.label : "",
+      hr_bpm: sh.h.hr_bpm, rmssd_ms: sh.h.rmssd_ms, sdnn_ms: sh.h.sdnn_ms,
+      hr_peak: hrv.peak.hr_bpm, rmssd_peak: hrv.peak.rmssd_ms, sdnn_peak: hrv.peak.sdnn_ms, n_ibi_peak: hrv.peak.n_ibi,
+      hr_foot: hrv.foot.hr_bpm, rmssd_foot: hrv.foot.rmssd_ms, sdnn_foot: hrv.foot.sdnn_ms, n_ibi_foot: hrv.foot.n_ibi,
+      beats_used: res.beats_used, valid_seconds: res.valid_seconds, duration_s: res.duration_s,
+      valid_share: res.valid_share, fps: res.fps, channel: res.channel,
+    });
+  }
+  const files = {};
+  Object.entries(res.files || {}).forEach(([n, t]) => {
+    if (n.endsWith("_raw.txt") || n.endsWith("_beats.txt") || n.endsWith("_avg_beat.txt")) files[n] = t;
+  });
+  return {
+    reading_id: uuid(), device_id: profile.device, name: profile.name || "",
+    recorded_local: ts.local, recorded_utc: ts.utc, tz_offset: ts.tz, local_hour: ts.hour,
+    meta: res.meta || rec.meta, summary, files,
+  };
+}
+
+function setUploadStatus(text, cls) {
+  const el = $("res-upload");
+  el.hidden = !text;
+  el.textContent = text || "";
+  el.className = "upload" + (cls ? " " + cls : "");
+}
+
+function saveReading(res) {
+  if (!UPLOAD_URL) { setUploadStatus(""); return; }
+  const payload = buildPayload(res);
+  const q = readQueue();
+  q.push(payload);
+  if (!writeQueue(q)) {
+    // phone storage full: try once now without keeping a copy
+    setUploadStatus("Saving…", "");
+    postReading(payload).then(() => setUploadStatus("Saved ✓", "ok"))
+      .catch(() => setUploadStatus("Could not save this reading (no connection and phone storage full). Use Share files below.", "bad"));
+    return;
+  }
+  setUploadStatus("Saving…", "");
+  sendQueue();
+}
+
+async function postReading(p) {
+  const r = await fetch(UPLOAD_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },   // plain text avoids a CORS preflight
+    body: JSON.stringify(p),
+    redirect: "follow",
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || "rejected");
+  return j;
+}
+
+async function sendQueue() {
+  if (!UPLOAD_URL || sending) return;
+  sending = true;
+  let failed = false;
+  try {
+    for (;;) {
+      const q = readQueue();
+      if (!q.length) break;
+      try {
+        await postReading(q[0]);
+      } catch (e) {
+        failed = true;
+        break;
+      }
+      const rest = readQueue().filter((x) => x.reading_id !== q[0].reading_id);
+      writeQueue(rest);
+    }
+  } finally {
+    sending = false;
+  }
+  const left = readQueue().length;
+  if ($("screen-results").classList.contains("active")) {
+    if (!failed) setUploadStatus("Saved ✓", "ok");
+    else setUploadStatus(`Not sent yet (no connection?). It is kept on this phone and will be sent automatically next time.`, "warn");
+  }
+  updatePending(left);
+}
+
+function updatePending(n) {
+  const el = $("pending");
+  if (!el) return;
+  el.hidden = !(UPLOAD_URL && n > 0);
+  el.textContent = n === 1 ? "1 reading is waiting to be sent." : `${n} readings are waiting to be sent.`;
+}
+
 function renderEngineFailure(message, name, rawText) {
   show("screen-results");
   R = null;
-  $("res-title").textContent = name;
+  $("res-title").textContent = (profile.name ? profile.name + " · " : "") + localStamp(rec.startedAt || new Date()).local;
   $("res-warn").innerHTML = note("bad", "The analysis engine could not load: " + esc(message) +
     ". Check the internet connection and reload the page. You can still save the raw recording below.");
   ["res-cards", "res-table", "legend", "res-details"].forEach((id) => { $(id).innerHTML = ""; });
@@ -703,7 +854,7 @@ function renderResults(res) {
   show("screen-results");
   R = res.ok ? res : null;
   const name = res.name || rec.name;
-  $("res-title").textContent = name;
+  $("res-title").textContent = (profile.name ? profile.name + " · " : "") + localStamp(rec.startedAt || new Date()).local;
   if (!res.ok) {
     $("res-warn").innerHTML = note("bad", esc(res.error || "Analysis failed."));
     ["res-cards", "res-table", "legend", "res-details", "avg-caption"].forEach((id) => { $(id).innerHTML = ""; });
@@ -713,12 +864,14 @@ function renderResults(res) {
   }
 
   const f = res.hrv.foot, p = res.hrv.peak;
+  const shown = shownMethod(res.hrv);
+  const h = shown.h;
   const warn = [];
   if (!res.valid_segments) {
     warn.push(note("bad", "No stretch of at least 6 clean beats was found, so heart rate and HRV could not be calculated. " +
       "Rest the hand, cover the camera and flash fully, press gently and keep still."));
   } else {
-    if (f.n_ibi < 20) warn.push(note("warn", `Only ${f.n_ibi} clean beat intervals. Treat RMSSD and SDNN as rough.`));
+    if (h.n_ibi < 20) warn.push(note("warn", `Only ${h.n_ibi} clean beat intervals. Treat RMSSD and SDNN as rough.`));
     if (res.valid_share < 0.5) warn.push(note("warn", `Only ${Math.round(100 * res.valid_share)}% of the recording was clean.`));
   }
   if (res.fps && res.fps < 24) warn.push(note("warn", `Frame rate was only ${fmt(res.fps, 1)} fps, so beat timing is coarse.`));
@@ -736,10 +889,13 @@ function renderResults(res) {
   $("res-warn").innerHTML = warn.join("");
 
   const card = (k, v, u) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="u">${u}</div></div>`;
-  $("res-cards").innerHTML = card("Heart rate", fmt(f.hr_bpm, 0), "bpm") + card("RMSSD", fmt(f.rmssd_ms, 1), "ms") +
-    card("SDNN", fmt(f.sdnn_ms, 1), "ms");
+  $("res-cards").innerHTML = card("Heart rate", fmt(h.hr_bpm, 0), "bpm") + card("RMSSD", fmt(h.rmssd_ms, 1), "ms") +
+    card("SDNN", fmt(h.sdnn_ms, 1), "ms");
+  $("res-method").textContent = res.valid_segments
+    ? `Shown: ${shown.label} (the method with the lower RMSSD). Both are in the table.` : "";
+  const th = (key, label) => `<th${shown.key === key ? ' class="shown"' : ""}>${label}</th>`;
   $("res-table").innerHTML =
-    `<tr><th></th><th>peak-to-peak</th><th>foot-to-foot</th></tr>` +
+    `<tr><th></th>${th("peak", "peak-to-peak")}${th("foot", "foot-to-foot")}</tr>` +
     `<tr><td>Heart rate (bpm)</td><td>${fmt(p.hr_bpm)}</td><td>${fmt(f.hr_bpm)}</td></tr>` +
     `<tr><td>RMSSD (ms)</td><td>${fmt(p.rmssd_ms)}</td><td>${fmt(f.rmssd_ms)}</td></tr>` +
     `<tr><td>SDNN (ms)</td><td>${fmt(p.sdnn_ms)}</td><td>${fmt(f.sdnn_ms)}</td></tr>` +
@@ -768,7 +924,7 @@ function renderResults(res) {
   renderLegend();
   drawAll();
   const summary = res.valid_segments
-    ? `HR ${fmt(f.hr_bpm, 0)} bpm, RMSSD ${fmt(f.rmssd_ms)} ms, SDNN ${fmt(f.sdnn_ms)} ms (foot-to-foot, ${f.n_ibi} intervals)`
+    ? `HR ${fmt(h.hr_bpm, 0)} bpm, RMSSD ${fmt(h.rmssd_ms)} ms, SDNN ${fmt(h.sdnn_ms)} ms (${shown.label}, ${h.n_ibi} intervals)`
     : "No clean beats found";
   renderDownloads(res.files, name, summary);
 }
@@ -1118,7 +1274,28 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(() => { if ($("screen-results").classList.contains("active") && R) drawAll(); }, 150);
 });
 
-$("btn-again").addEventListener("click", () => show("screen-start"));
+$("btn-again").addEventListener("click", () => { show("screen-start"); updatePending(readQueue().length); });
+
+// ---- first-time name screen ----
+function showWho() {
+  $("who").innerHTML = profile.name ? `Measuring as <b>${esc(profile.name)}</b>` : "";
+}
+$("btn-welcome").addEventListener("click", () => {
+  const name = $("inp-name").value.trim().replace(/\s+/g, " ");
+  const err = $("err-welcome");
+  if (name.length < 2) { err.textContent = "Please enter your name."; err.hidden = false; return; }
+  if (!$("chk-consent").checked) { err.textContent = "Please tick the box to agree before continuing."; err.hidden = false; return; }
+  profile.name = name.slice(0, 80);
+  store("pp_name", profile.name);
+  store("pp_consent_at", new Date().toISOString());
+  if (load("pp_name") !== profile.name) {
+    err.textContent = "This browser is not allowing the page to remember your name (private mode?). Readings will still work.";
+    err.hidden = false;
+  }
+  showWho();
+  show("screen-start");
+});
+window.addEventListener("online", () => sendQueue());
 
 // ====================================================================
 // Boot
@@ -1135,5 +1312,9 @@ $("btn-again").addEventListener("click", () => show("screen-start"));
     $("sel-camera").appendChild(o);
     $("sel-camera").value = cam;
   }
+  showWho();
+  if (!profile.name) show("screen-welcome");
+  updatePending(readQueue().length);
   startEngine();
+  sendQueue();
 })();

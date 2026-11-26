@@ -108,3 +108,16 @@ canvas.sd2 { height: 140px; margin-top: 6px; }
   color: var(--blue); text-decoration: none; font-size: 14px; word-break: break-all; }
 #btn-share { margin-top: 8px; width: 100%; }
 .foot { max-width: 640px; margin: 0 auto; padding: 8px 16px 28px; text-align: center; }
+
+/* v2: welcome screen, upload status */
+.field { display: block; color: var(--muted); margin: 14px 0 6px; }
+input.text { width: 100%; font: inherit; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+.consent { display: flex; gap: 10px; align-items: flex-start; margin: 16px 0 4px; font-size: 14px; }
+.consent input { width: 20px; height: 20px; margin-top: 2px; flex: none; }
+.who { color: var(--muted); margin: 0 0 4px; }
+.upload { font-size: 13px; margin: 0 0 8px; padding: 6px 10px; border-radius: 10px; background: #eef1f5; color: var(--muted); }
+.upload.ok { background: #e3f4ea; color: var(--good); }
+.upload.warn { background: #fef5e7; color: #7e5109; }
+.upload.bad { background: #fdecea; color: #922b21; }
+.method { margin: 6px 2px 0; }
+.tbl th.shown { color: var(--brand); text-decoration: underline; }
