@@ -6,7 +6,7 @@ const APP_VERSION = "2";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
-const UPLOAD_URL = params.get("upload") || "";
+const UPLOAD_URL = params.get("upload") || "https://script.google.com/macros/s/AKfycbxMQYTBd3ROj_vZOQ1PLWSIA0fYB4CqL0kCDBPtJL4U0U-hM0nzsfgvE4PQDwTPn-d2ZQ/exec";
 const PYODIDE_URL = params.get("pyodide") || "https://cdn.jsdelivr.net/pyodide/v0.29.5/full/";
 
 const CROP = 0.5;            // same centre crop as phone_ppg_trace.py
