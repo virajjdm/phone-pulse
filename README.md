@@ -17,7 +17,9 @@ inside Pyodide. Nothing is uploaded anywhere.
 | `ppg_beats.py` | copy of `D:\phone_pulse\ppg_beats.py`, unchanged |
 | `apps_script.gs` | receiver that stores readings in a Google Sheet + Drive (not uploaded to GitHub) |
 
-## Put it online (GitHub Pages, free)
+## Put it online (GitHub Pages, free) — first time only
+
+Already online? Skip to **Updating**.
 
 1. Sign in at github.com (create a free account if needed).
 2. **New repository** → name it e.g. `phone-pulse` → **Public** → Create.
@@ -61,9 +63,28 @@ Notes
   browser, asks again and creates a new device id.
 - Edit the consent sentence in `index.html` (welcome screen) to name you or Atreya as the organiser.
 
+## Daily insight (version 3)
+
+After each reading, the Sheet script compares it with the same person's earlier morning readings and
+returns 2–3 lines that appear on the results screen (and stay on the start screen until the next one).
+The same text is stored in the sheet's `insight` column. The rules are written out at the top of the
+INSIGHT section in `apps_script.gs`:
+
+- only readings taken before 8 am with the phone camera count as morning readings;
+- signal quality: good = ≥30 clean beat intervals and ≥50% of the recording usable; fair = ≥30 intervals and
+  35–50% usable (heart rate only); anything less gets a "please measure again" message;
+- the baseline is the median and robust spread of the person's good morning readings over the last 30 days,
+  needing at least 5 earlier mornings; until then the message says the app is still learning their range;
+- today is labelled within normal, well rested, mild strain or clear strain; strain on 2–3 mornings in a row
+  gives firmer advice; resting heart rate above 100 or below 40 bpm adds a "mention it to a doctor if it keeps
+  happening" line.
+
+To change the wording or thresholds, edit `apps_script.gs` in the Sheet and deploy a new version.
+
 ## Updating
 
-- Edit the files and upload them again to the repository (same place; GitHub replaces them).
+- In your existing repository: **Add file → Upload files**, drag in the changed files, **Commit changes**.
+  Files with the same name replace the old ones; the site updates at the same link within a minute or two.
 - If you change `ppg_beats.py` or `phone_core.py`, also raise `APP_VERSION` at the top of
   `app.js` (e.g. "2" → "3") so phones fetch the new Python files instead of cached ones. When you change
   `app.js` or `style.css`, also raise the `?v=` numbers in `index.html`.

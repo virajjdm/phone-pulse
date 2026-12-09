@@ -121,3 +121,8 @@ input.text { width: 100%; font: inherit; padding: 12px; border: 1px solid var(--
 .upload.bad { background: #fdecea; color: #922b21; }
 .method { margin: 6px 2px 0; }
 .tbl th.shown { color: var(--brand); text-decoration: underline; }
+
+/* v3: daily insight */
+.insight { background: #eef4fb; border: 1px solid #d3e2f3; border-radius: 12px; padding: 10px 12px; margin: 0 0 12px;
+  font-size: 15px; line-height: 1.45; }
+.insight .k { font-size: 12px; font-weight: 650; color: var(--blue); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .3px; }

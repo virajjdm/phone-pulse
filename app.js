@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "2";
+const APP_VERSION = "3";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -776,15 +776,47 @@ function setUploadStatus(text, cls) {
   el.className = "upload" + (cls ? " " + cls : "");
 }
 
+// ---- daily insight (written by the Sheet script and returned with the upload) ----
+let currentReadingId = null;
+
+function insightDate(local) {
+  const d = String(local || "").slice(0, 10).split("-").map(Number);
+  if (d.length !== 3 || !d[0]) return "";
+  return new Date(d[0], d[1] - 1, d[2]).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+function showInsight(el, text, when) {
+  if (!el) return;
+  el.hidden = !text;
+  el.innerHTML = text ? `<div class="k">${when ? "Insight · " + esc(when) : "Today's insight"}</div><div>${esc(text)}</div>` : "";
+}
+
+function gotInsight(p, text) {
+  if (!text) return;
+  store("pp_last_insight", JSON.stringify({ text, local: p.recorded_local }));
+  if (p.reading_id === currentReadingId && $("screen-results").classList.contains("active")) {
+    showInsight($("res-insight"), text, "");
+  }
+  showLastInsight();
+}
+
+function showLastInsight() {
+  let last = null;
+  try { last = JSON.parse(load("pp_last_insight") || "null"); } catch (e) { last = null; }
+  showInsight($("last-insight"), last && last.text, last ? insightDate(last.local) : "");
+}
+
 function saveReading(res) {
+  showInsight($("res-insight"), "", "");
   if (!UPLOAD_URL) { setUploadStatus(""); return; }
   const payload = buildPayload(res);
+  currentReadingId = payload.reading_id;
   const q = readQueue();
   q.push(payload);
   if (!writeQueue(q)) {
     // phone storage full: try once now without keeping a copy
     setUploadStatus("Saving…", "");
-    postReading(payload).then(() => setUploadStatus("Saved ✓", "ok"))
+    postReading(payload).then((j) => { setUploadStatus("Saved ✓", "ok"); gotInsight(payload, j.insight); })
       .catch(() => setUploadStatus("Could not save this reading (no connection and phone storage full). Use Share files below.", "bad"));
     return;
   }
@@ -814,7 +846,8 @@ async function sendQueue() {
       const q = readQueue();
       if (!q.length) break;
       try {
-        await postReading(q[0]);
+        const j = await postReading(q[0]);
+        gotInsight(q[0], j.insight);
       } catch (e) {
         failed = true;
         break;
@@ -1274,7 +1307,7 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(() => { if ($("screen-results").classList.contains("active") && R) drawAll(); }, 150);
 });
 
-$("btn-again").addEventListener("click", () => { show("screen-start"); updatePending(readQueue().length); });
+$("btn-again").addEventListener("click", () => { show("screen-start"); updatePending(readQueue().length); showLastInsight(); });
 
 // ---- first-time name screen ----
 function showWho() {
@@ -1315,6 +1348,7 @@ window.addEventListener("online", () => sendQueue());
   showWho();
   if (!profile.name) show("screen-welcome");
   updatePending(readQueue().length);
+  showLastInsight();
   startEngine();
   sendQueue();
 })();
