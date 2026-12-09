@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "6";
+const APP_VERSION = "7";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -403,6 +403,35 @@ function meanLast(key, seconds) {
   return mean(L[key], windowStart(L.t, seconds));
 }
 
+// ---- saved camera calibration (per phone camera, kept in this browser) ----
+// Exposure and ISO found to give a good picture are saved and reused on later readings, so every
+// reading from a phone uses the same camera settings. Each reading still checks the brightness once
+// and recalibrates only if it is out of range or a different camera is used.
+const CAL_STORE = "pp_cam_cal_v1";
+const BRIGHT_LO = 70, BRIGHT_HI = 160, BRIGHT_AIM = 105;   // mean red brightness accepted after locking
+const SAT_MAX = 0.10;                                      // share of saturated red pixels accepted
+const ISO_CAP = 1600;                                      // never go above this (noise)
+
+function cameraKey(tr) {
+  let id = "";
+  try { id = tr.getSettings().deviceId || ""; } catch (e) { /* ignore */ }
+  return id + "|" + (tr.label || "");
+}
+function loadCal(k) {
+  try { return (JSON.parse(localStorage.getItem(CAL_STORE) || "{}"))[k] || null; } catch (e) { return null; }
+}
+function saveCal(k, v) {
+  try {
+    const all = JSON.parse(localStorage.getItem(CAL_STORE) || "{}");
+    all[k] = v;
+    localStorage.setItem(CAL_STORE, JSON.stringify(all));
+  } catch (e) { /* storage unavailable: calibrate each time */ }
+}
+async function measureAfter(ms) {
+  await sleep(ms);
+  return { r: meanLast("r", 0.4), g: meanLast("g", 0.4), c: meanLast("c", 0.4) };
+}
+
 async function lockCamera() {
   const tr = rec.track;
   if (!tr || !tr.getCapabilities || !tr.getSettings || !tr.applyConstraints) return "not supported (no camera controls in this browser)";
@@ -421,58 +450,10 @@ async function lockCamera() {
     if (rec.torch) set.torch = true;      // keep the flash on; some phones reset it on any change
     await tr.applyConstraints({ advanced: [set] });
   };
-  // brightness check uses the channel that is not saturated (green when red is at the ceiling)
-  const key = (meanLast("c", 0.6) || 0) > 0.1 ? "g" : "r";
-  const before = meanLast(key, 0.6);
   const fpsBefore = fpsLast(1.5);
+  const before = { r: meanLast("r", 0.6), g: meanLast("g", 0.6), c: meanLast("c", 0.6) };
 
-  // 1. exposure: manual mode first, then the exposure time the camera had settled on
-  let exposure = false;
-  if (has("exposureMode", "manual")) {
-    try {
-      await apply({ exposureMode: "manual" });
-      await sleep(250);
-      const auto = typeof s0.exposureTime === "number" ? s0.exposureTime : null;
-      const t = snapToRange(auto !== null ? Math.min(auto, TARGET_EXPOSURE) : TARGET_EXPOSURE, caps.exposureTime);
-      let timeOk = false;
-      try {
-        await apply({ exposureTime: t });
-        timeOk = true;
-        steps.push(`exposure time ${+t.toFixed(1)} set (auto was ${auto === null ? "?" : +auto.toFixed(1)})`);
-      } catch (e) {
-        steps.push(`exposure time ${+t.toFixed(1)}: ${e.name}`);
-      }
-      // ISO: lock it too, otherwise the camera raises it to make up for the shorter exposure (more noise)
-      // and keeps re-adjusting it during the recording (brightness jumps)
-      if (caps.iso) {
-        const autoIso = typeof s0.iso === "number" ? s0.iso : null;
-        const iso = snapToRange(TARGET_ISO || (autoIso !== null ? autoIso : caps.iso.min), caps.iso);
-        try {
-          await apply({ iso });
-          steps.push(`iso ${+iso.toFixed(0)} set (auto was ${autoIso === null ? "?" : +autoIso.toFixed(0)})`);
-        } catch (e) {
-          steps.push(`iso ${+iso.toFixed(0)}: ${e.name}`);
-        }
-      } else {
-        steps.push("iso not offered");
-      }
-      await sleep(1500);                       // let the camera settle, then see what it reports and does
-      const s1 = tr.getSettings();
-      const fpsAfter = fpsLast(1.0);
-      steps.push(`phone now reports mode ${s1.exposureMode || "?"}, time ${typeof s1.exposureTime === "number" ? +s1.exposureTime.toFixed(1) : "?"}` +
-        `, iso ${typeof s1.iso === "number" ? +s1.iso.toFixed(0) : "?"}`);
-      steps.push(`fps ${fpsBefore ? fpsBefore.toFixed(1) : "?"} -> ${fpsAfter ? fpsAfter.toFixed(1) : "?"}`);
-      // counted as locked if the phone says manual, or accepted the time and reports it back
-      exposure = s1.exposureMode === "manual" ||
-        (timeOk && typeof s1.exposureTime === "number" && Math.abs(s1.exposureTime - t) <= Math.max(1, 0.05 * t));
-    } catch (e) {
-      steps.push("exposure manual: " + e.name);
-    }
-  } else {
-    steps.push("manual exposure not offered");
-  }
-
-  // 2. white balance
+  // 1. white balance and 2. focus first, so their small jumps are over before exposure is set
   let wb = false;
   if (has("whiteBalanceMode", "manual")) {
     try {
@@ -487,8 +468,6 @@ async function lockCamera() {
       steps.push("white balance: " + e.name);
     }
   }
-
-  // 3. focus
   let focus = false;
   if (has("focusMode", "manual")) {
     try {
@@ -504,21 +483,104 @@ async function lockCamera() {
     }
   }
 
-  // 4. if the shorter exposure left the picture too dark (or made it much brighter), go back to automatic
-  let status;
-  if (exposure) {
-    const after = meanLast(key, 0.5);
-    steps.push(`brightness ${before ? before.toFixed(0) : "?"} -> ${after ? after.toFixed(0) : "?"}`);
-    if (before && after && (after < 15 || after / before < 0.4 || after / before > 1.5)) {
-      try { await apply({ exposureMode: "continuous" }); } catch (e) { /* ignore */ }
-      await sleep(800);
-      exposure = false;
-      steps.push(`reverted: brightness ${before.toFixed(0)} -> ${after.toFixed(0)}`);
+  // 3. exposure: manual mode, then the exposure time, then ISO (saved, or calibrated from brightness)
+  let exposure = false;
+  if (has("exposureMode", "manual")) {
+    try {
+      await apply({ exposureMode: "manual" });
+      await sleep(250);
+      const auto = typeof s0.exposureTime === "number" ? s0.exposureTime : null;
+      const t = snapToRange(auto ? Math.min(auto, TARGET_EXPOSURE) : TARGET_EXPOSURE, caps.exposureTime);
+      let timeOk = false;
+      try {
+        await apply({ exposureTime: t });
+        timeOk = true;
+        steps.push(`exposure time ${+t.toFixed(1)} set (auto was ${auto === null ? "?" : +auto.toFixed(1)})`);
+      } catch (e) {
+        steps.push(`exposure time ${+t.toFixed(1)}: ${e.name}`);
+      }
+
+      let m = null;
+      if (caps.iso) {
+        const camKey = cameraKey(tr);
+        const saved = loadCal(camKey);
+        const useSaved = !TARGET_ISO && saved && Math.abs(saved.exposureTime - t) < 1;
+        const lo = caps.iso.min, hi = Math.min(caps.iso.max, ISO_CAP);
+        const snapIso = (v) => Math.max(lo, Math.min(hi, snapToRange(v, caps.iso)));
+        let iso = snapIso(TARGET_ISO || (useSaved ? saved.iso : 200));
+        const tried = [];
+        let ok = false;
+        for (let k = 0; k < 5; k++) {
+          try { await apply({ iso }); } catch (e) { tried.push(`iso ${iso}: ${e.name}`); break; }
+          m = await measureAfter(650);
+          ok = m.c <= SAT_MAX && m.r >= BRIGHT_LO && m.r <= BRIGHT_HI;
+          tried.push(`iso ${+iso.toFixed(0)} -> red ${m.r ? m.r.toFixed(0) : "?"}${m.c > SAT_MAX ? ` (${Math.round(100 * m.c)}% saturated)` : ""}`);
+          if (ok || TARGET_ISO) break;
+          let factor = BRIGHT_AIM / Math.max(m.r || 1, 1);
+          if (m.c > SAT_MAX) factor = Math.min(factor, 0.6);
+          const next = snapIso(iso * Math.max(0.25, Math.min(4, factor)));
+          if (Math.abs(next - iso) < 1) break;          // at the limit of what the phone allows
+          iso = next;
+        }
+        if (useSaved && tried.length === 1 && ok) steps.push(`iso ${+iso.toFixed(0)} (saved setting reused, red ${m.r.toFixed(0)})`);
+        else steps.push(`iso ${TARGET_ISO ? "fixed by link" : useSaved ? "saved setting out of range, recalibrated" : "calibrated"}: ${tried.join(", ")}`);
+        if (ok && !TARGET_ISO) {
+          saveCal(camKey, { exposureTime: t, iso, red: Math.round(m.r), saved: new Date().toISOString().slice(0, 10) });
+        }
+      } else {
+        steps.push("iso not offered");
+        m = await measureAfter(650);
+      }
+
+      const s1 = tr.getSettings();
+      const fpsAfter = fpsLast(1.0);
+      steps.push(`phone now reports mode ${s1.exposureMode || "?"}, time ${typeof s1.exposureTime === "number" ? +s1.exposureTime.toFixed(1) : "?"}` +
+        `, iso ${typeof s1.iso === "number" ? +s1.iso.toFixed(0) : "?"}`);
+      steps.push(`fps ${fpsBefore ? fpsBefore.toFixed(1) : "?"} -> ${fpsAfter ? fpsAfter.toFixed(1) : "?"}`);
+      exposure = s1.exposureMode === "manual" ||
+        (timeOk && typeof s1.exposureTime === "number" && Math.abs(s1.exposureTime - t) <= Math.max(1, 0.05 * t));
+
+      // 4. still far too dark (both channels) even at the highest ISO allowed: go back to automatic
+      if (exposure && m && (m.r || 0) < 40 && (m.g || 0) < 15) {
+        try { await apply({ exposureMode: "continuous" }); } catch (e) { /* ignore */ }
+        await sleep(800);
+        exposure = false;
+        steps.push(`reverted: too dark (red ${m.r ? m.r.toFixed(0) : "?"})`);
+      }
+      steps.push(`brightness red ${before.r ? before.r.toFixed(0) : "?"} -> ${m && m.r ? m.r.toFixed(0) : "?"}`);
+    } catch (e) {
+      steps.push("exposure manual: " + e.name);
     }
+  } else {
+    steps.push("manual exposure not offered");
   }
+
   const locked = [exposure && "exposure", wb && "white balance", focus && "focus"].filter(Boolean);
-  status = exposure ? "locked: " + locked.join(", ") : (locked.length ? "exposure auto; locked: " + locked.join(", ") : "not locked");
+  const status = exposure ? "locked: " + locked.join(", ") : (locked.length ? "exposure auto; locked: " + locked.join(", ") : "not locked");
   return `${status} | ${steps.join("; ")} | phone offers ${offered}`;
+}
+
+// After locking, wait until the picture brightness has stopped changing (max 4 s), so the
+// steps of the lock never reach the recorded data.
+async function waitSteady() {
+  const t0 = performance.now();
+  await sleep(1000);
+  while (performance.now() - t0 < 4000) {
+    const L = rec.live;
+    const n = L.t.length;
+    if (n > 10) {
+      const tEnd = L.t[n - 1];
+      const a = [], b = [];
+      for (let i = 0; i < n; i++) {
+        if (L.t[i] > tEnd - 0.5) a.push(L.r[i]);
+        else if (L.t[i] > tEnd - 1.0) b.push(L.r[i]);
+      }
+      const ma = a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+      const mb = b.reduce((x, y) => x + y, 0) / Math.max(1, b.length);
+      if (a.length && b.length && Math.abs(ma - mb) <= 0.03 * Math.max(mb, 1)) return;
+    }
+    await sleep(250);
+  }
 }
 
 function stopCamera() {
@@ -597,6 +659,9 @@ async function beginRecording() {
   $("btn-rec-now").hidden = true;
   $("rec-phase").textContent = "Locking exposure…";
   const lock = await lockCamera();
+  if (!rec.active) return;
+  $("rec-phase").textContent = "Settling…";
+  await waitSteady();
   if (!rec.active) return;
   rec.meta.exposure_lock = lock;
   setBadge("badge-lock", lock.startsWith("locked") ? "Exposure: locked" : "Exposure: auto",
