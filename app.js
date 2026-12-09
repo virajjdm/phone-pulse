@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "3";
+const APP_VERSION = "4";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -358,46 +358,123 @@ async function startCamera() {
   setBadge("badge-torch", rec.torch ? "Flash: on" : "Flash: unavailable", rec.torch ? "ok" : "no");
 }
 
+// Lock exposure (and, where the phone allows, white balance and focus) once the picture has settled.
+// Each setting is applied in its own call, so a refusal of one cannot undo the others, and every value
+// is rounded into the range and step the phone reports. Exposure is switched to manual first and its
+// time set in a second call, because some phones ignore an exposure time sent together with the mode.
+// The result string (stored in the sheet's exposure_lock column) lists what the phone offered and what worked.
+function snapToRange(v, r) {
+  if (typeof v !== "number" || !r || typeof r !== "object") return v;
+  let x = v;
+  if (typeof r.min === "number") x = Math.max(x, r.min);
+  if (typeof r.max === "number") x = Math.min(x, r.max);
+  if (typeof r.step === "number" && r.step > 0 && typeof r.min === "number") {
+    x = r.min + Math.round((x - r.min) / r.step) * r.step;
+    if (typeof r.max === "number") x = Math.min(x, r.max);
+  }
+  return x;
+}
+
+function describeRange(r) {
+  if (!r || typeof r !== "object") return "?";
+  const f = (v) => (typeof v === "number" ? +v.toFixed(2) : "?");
+  return `${f(r.min)}-${f(r.max)}` + (typeof r.step === "number" ? ` step ${f(r.step)}` : "");
+}
+
+function meanLast(key, seconds) {
+  const L = rec.live;
+  if (!L.t.length) return null;
+  return mean(L[key], windowStart(L.t, seconds));
+}
+
 async function lockCamera() {
   const tr = rec.track;
-  if (!tr || !tr.getCapabilities || !tr.getSettings) return "not supported";
+  if (!tr || !tr.getCapabilities || !tr.getSettings || !tr.applyConstraints) return "not supported (no camera controls in this browser)";
   let caps = {};
-  try { caps = tr.getCapabilities() || {}; } catch (e) { return "not supported"; }
-  const s = tr.getSettings();
-  const want = {}, parts = [];
-  const can = (key, mode) => Array.isArray(caps[key]) && caps[key].includes(mode);
-  if (can("exposureMode", "manual") && typeof s.exposureTime === "number") {
-    want.exposureMode = "manual"; want.exposureTime = s.exposureTime; parts.push("exposure");
+  try { caps = tr.getCapabilities() || {}; } catch (e) { return "not supported (" + e.name + ")"; }
+  const s0 = tr.getSettings();
+  const has = (key, mode) => Array.isArray(caps[key]) && caps[key].includes(mode);
+  const offered = `exposure modes [${(caps.exposureMode || []).join(",") || "none"}]` +
+    (caps.exposureTime ? ` time ${describeRange(caps.exposureTime)}` : "") +
+    `, white balance [${(caps.whiteBalanceMode || []).join(",") || "none"}]` +
+    `, focus [${(caps.focusMode || []).join(",") || "none"}]`;
+  const steps = [];
+  const apply = async (c) => {
+    const set = Object.assign({}, c);
+    if (rec.torch) set.torch = true;      // keep the flash on; some phones reset it on any change
+    await tr.applyConstraints({ advanced: [set] });
+  };
+  // brightness check uses the channel that is not saturated (green when red is at the ceiling)
+  const key = (meanLast("c", 0.6) || 0) > 0.1 ? "g" : "r";
+  const before = meanLast(key, 0.6);
+
+  // 1. exposure: manual mode first, then the exposure time the camera had settled on
+  let exposure = false;
+  if (has("exposureMode", "manual")) {
+    try {
+      await apply({ exposureMode: "manual" });
+      await sleep(250);
+      const t = snapToRange(typeof s0.exposureTime === "number" ? s0.exposureTime : tr.getSettings().exposureTime, caps.exposureTime);
+      if (typeof t === "number") {
+        try { await apply({ exposureTime: t }); steps.push(`exposure time ${+t.toFixed(2)} ok`); }
+        catch (e) { steps.push(`exposure time ${+t.toFixed(2)}: ${e.name}`); }
+      }
+      exposure = tr.getSettings().exposureMode === "manual";
+      steps.push(exposure ? "exposure manual ok" : "exposure manual not applied");
+    } catch (e) {
+      steps.push("exposure manual: " + e.name);
+    }
+  } else {
+    steps.push("manual exposure not offered");
   }
-  if (can("whiteBalanceMode", "manual") && typeof s.colorTemperature === "number") {
-    want.whiteBalanceMode = "manual"; want.colorTemperature = s.colorTemperature; parts.push("white balance");
+
+  // 2. white balance
+  let wb = false;
+  if (has("whiteBalanceMode", "manual")) {
+    try {
+      await apply({ whiteBalanceMode: "manual" });
+      if (typeof s0.colorTemperature === "number" && caps.colorTemperature) {
+        try { await apply({ colorTemperature: snapToRange(s0.colorTemperature, caps.colorTemperature) }); }
+        catch (e) { steps.push("colour temperature: " + e.name); }
+      }
+      wb = tr.getSettings().whiteBalanceMode === "manual";
+      steps.push(wb ? "white balance manual ok" : "white balance not applied");
+    } catch (e) {
+      steps.push("white balance: " + e.name);
+    }
   }
-  if (can("focusMode", "manual") && typeof s.focusDistance === "number") {
-    want.focusMode = "manual"; want.focusDistance = s.focusDistance; parts.push("focus");
+
+  // 3. focus
+  let focus = false;
+  if (has("focusMode", "manual")) {
+    try {
+      await apply({ focusMode: "manual" });
+      if (typeof s0.focusDistance === "number" && caps.focusDistance) {
+        try { await apply({ focusDistance: snapToRange(s0.focusDistance, caps.focusDistance) }); }
+        catch (e) { steps.push("focus distance: " + e.name); }
+      }
+      focus = tr.getSettings().focusMode === "manual";
+      steps.push(focus ? "focus manual ok" : "focus not applied");
+    } catch (e) {
+      steps.push("focus: " + e.name);
+    }
   }
-  if (!parts.length) return "not supported";
-  if (rec.torch) want.torch = true;
-  const before = meanRedLast(0.6);
-  try {
-    await tr.applyConstraints({ advanced: [want] });
-  } catch (e) {
-    return "not supported (" + e.name + ")";
-  }
-  await sleep(800);
-  const after = meanRedLast(0.5);
-  if (before && after && (after / before < 0.75 || after / before > 1.33)) {
-    const back = {};
-    if (want.exposureMode) back.exposureMode = "continuous";
-    if (want.whiteBalanceMode) back.whiteBalanceMode = "continuous";
-    if (want.focusMode) back.focusMode = "continuous";
-    if (rec.torch) back.torch = true;
-    try { await tr.applyConstraints({ advanced: [back] }); } catch (e) { /* ignore */ }
+
+  // 4. if locking made the picture much brighter or darker, go back to automatic exposure
+  let status;
+  if (exposure) {
     await sleep(800);
-    return "reverted to auto (brightness jumped)";
+    const after = meanLast(key, 0.5);
+    if (before && after && (after / before < 0.75 || after / before > 1.33)) {
+      try { await apply({ exposureMode: "continuous" }); } catch (e) { /* ignore */ }
+      await sleep(800);
+      exposure = false;
+      steps.push(`reverted: brightness ${before.toFixed(0)} -> ${after.toFixed(0)}`);
+    }
   }
-  const now = tr.getSettings();
-  if (want.exposureMode && now.exposureMode && now.exposureMode !== "manual") return "not applied by the phone";
-  return "locked: " + parts.join(", ");
+  const locked = [exposure && "exposure", wb && "white balance", focus && "focus"].filter(Boolean);
+  status = exposure ? "locked: " + locked.join(", ") : (locked.length ? "exposure auto; locked: " + locked.join(", ") : "not locked");
+  return `${status} | ${steps.join("; ")} | phone offers ${offered}`;
 }
 
 function stopCamera() {
