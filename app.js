@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "4";
+const APP_VERSION = "5";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -381,6 +381,20 @@ function describeRange(r) {
   return `${f(r.min)}-${f(r.max)}` + (typeof r.step === "number" ? ` step ${f(r.step)}` : "");
 }
 
+// Exposure time asked for when the phone allows manual exposure, in Chrome's units (0.1 ms): 300 = 30 ms.
+// Long automatic exposures (e.g. 50 ms) cap the frame rate (50 ms -> 20 fps); 30 ms leaves room for 30 fps.
+// If the automatic exposure is already shorter, it is kept.
+const TARGET_EXPOSURE = 300;
+
+function fpsLast(seconds) {
+  const L = rec.live;
+  if (L.t.length < 3) return null;
+  const i0 = windowStart(L.t, seconds);
+  const n = L.t.length - 1 - i0;
+  const span = L.t[L.t.length - 1] - L.t[i0];
+  return n > 1 && span > 0 ? n / span : null;
+}
+
 function meanLast(key, seconds) {
   const L = rec.live;
   if (!L.t.length) return null;
@@ -407,6 +421,7 @@ async function lockCamera() {
   // brightness check uses the channel that is not saturated (green when red is at the ceiling)
   const key = (meanLast("c", 0.6) || 0) > 0.1 ? "g" : "r";
   const before = meanLast(key, 0.6);
+  const fpsBefore = fpsLast(1.5);
 
   // 1. exposure: manual mode first, then the exposure time the camera had settled on
   let exposure = false;
@@ -414,13 +429,24 @@ async function lockCamera() {
     try {
       await apply({ exposureMode: "manual" });
       await sleep(250);
-      const t = snapToRange(typeof s0.exposureTime === "number" ? s0.exposureTime : tr.getSettings().exposureTime, caps.exposureTime);
-      if (typeof t === "number") {
-        try { await apply({ exposureTime: t }); steps.push(`exposure time ${+t.toFixed(2)} ok`); }
-        catch (e) { steps.push(`exposure time ${+t.toFixed(2)}: ${e.name}`); }
+      const auto = typeof s0.exposureTime === "number" ? s0.exposureTime : null;
+      const t = snapToRange(auto !== null ? Math.min(auto, TARGET_EXPOSURE) : TARGET_EXPOSURE, caps.exposureTime);
+      let timeOk = false;
+      try {
+        await apply({ exposureTime: t });
+        timeOk = true;
+        steps.push(`exposure time ${+t.toFixed(1)} set (auto was ${auto === null ? "?" : +auto.toFixed(1)})`);
+      } catch (e) {
+        steps.push(`exposure time ${+t.toFixed(1)}: ${e.name}`);
       }
-      exposure = tr.getSettings().exposureMode === "manual";
-      steps.push(exposure ? "exposure manual ok" : "exposure manual not applied");
+      await sleep(1500);                       // let the camera settle, then see what it reports and does
+      const s1 = tr.getSettings();
+      const fpsAfter = fpsLast(1.0);
+      steps.push(`phone now reports mode ${s1.exposureMode || "?"}, time ${typeof s1.exposureTime === "number" ? +s1.exposureTime.toFixed(1) : "?"}`);
+      steps.push(`fps ${fpsBefore ? fpsBefore.toFixed(1) : "?"} -> ${fpsAfter ? fpsAfter.toFixed(1) : "?"}`);
+      // counted as locked if the phone says manual, or accepted the time and reports it back
+      exposure = s1.exposureMode === "manual" ||
+        (timeOk && typeof s1.exposureTime === "number" && Math.abs(s1.exposureTime - t) <= Math.max(1, 0.05 * t));
     } catch (e) {
       steps.push("exposure manual: " + e.name);
     }
@@ -460,12 +486,12 @@ async function lockCamera() {
     }
   }
 
-  // 4. if locking made the picture much brighter or darker, go back to automatic exposure
+  // 4. if the shorter exposure left the picture too dark (or made it much brighter), go back to automatic
   let status;
   if (exposure) {
-    await sleep(800);
     const after = meanLast(key, 0.5);
-    if (before && after && (after / before < 0.75 || after / before > 1.33)) {
+    steps.push(`brightness ${before ? before.toFixed(0) : "?"} -> ${after ? after.toFixed(0) : "?"}`);
+    if (before && after && (after < 15 || after / before < 0.4 || after / before > 1.5)) {
       try { await apply({ exposureMode: "continuous" }); } catch (e) { /* ignore */ }
       await sleep(800);
       exposure = false;
