@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "5";
+const APP_VERSION = "6";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -384,7 +384,9 @@ function describeRange(r) {
 // Exposure time asked for when the phone allows manual exposure, in Chrome's units (0.1 ms): 300 = 30 ms.
 // Long automatic exposures (e.g. 50 ms) cap the frame rate (50 ms -> 20 fps); 30 ms leaves room for 30 fps.
 // If the automatic exposure is already shorter, it is kept.
-const TARGET_EXPOSURE = 300;
+// For testing, the page link can override it: ...?exp=400 (and ISO with ...?iso=100).
+const TARGET_EXPOSURE = Number(params.get("exp")) || 300;
+const TARGET_ISO = Number(params.get("iso")) || null;    // null = keep the ISO the camera used before locking
 
 function fpsLast(seconds) {
   const L = rec.live;
@@ -410,6 +412,7 @@ async function lockCamera() {
   const has = (key, mode) => Array.isArray(caps[key]) && caps[key].includes(mode);
   const offered = `exposure modes [${(caps.exposureMode || []).join(",") || "none"}]` +
     (caps.exposureTime ? ` time ${describeRange(caps.exposureTime)}` : "") +
+    (caps.iso ? `, iso ${describeRange(caps.iso)}` : ", iso not offered") +
     `, white balance [${(caps.whiteBalanceMode || []).join(",") || "none"}]` +
     `, focus [${(caps.focusMode || []).join(",") || "none"}]`;
   const steps = [];
@@ -439,10 +442,25 @@ async function lockCamera() {
       } catch (e) {
         steps.push(`exposure time ${+t.toFixed(1)}: ${e.name}`);
       }
+      // ISO: lock it too, otherwise the camera raises it to make up for the shorter exposure (more noise)
+      // and keeps re-adjusting it during the recording (brightness jumps)
+      if (caps.iso) {
+        const autoIso = typeof s0.iso === "number" ? s0.iso : null;
+        const iso = snapToRange(TARGET_ISO || (autoIso !== null ? autoIso : caps.iso.min), caps.iso);
+        try {
+          await apply({ iso });
+          steps.push(`iso ${+iso.toFixed(0)} set (auto was ${autoIso === null ? "?" : +autoIso.toFixed(0)})`);
+        } catch (e) {
+          steps.push(`iso ${+iso.toFixed(0)}: ${e.name}`);
+        }
+      } else {
+        steps.push("iso not offered");
+      }
       await sleep(1500);                       // let the camera settle, then see what it reports and does
       const s1 = tr.getSettings();
       const fpsAfter = fpsLast(1.0);
-      steps.push(`phone now reports mode ${s1.exposureMode || "?"}, time ${typeof s1.exposureTime === "number" ? +s1.exposureTime.toFixed(1) : "?"}`);
+      steps.push(`phone now reports mode ${s1.exposureMode || "?"}, time ${typeof s1.exposureTime === "number" ? +s1.exposureTime.toFixed(1) : "?"}` +
+        `, iso ${typeof s1.iso === "number" ? +s1.iso.toFixed(0) : "?"}`);
       steps.push(`fps ${fpsBefore ? fpsBefore.toFixed(1) : "?"} -> ${fpsAfter ? fpsAfter.toFixed(1) : "?"}`);
       // counted as locked if the phone says manual, or accepted the time and reports it back
       exposure = s1.exposureMode === "manual" ||
@@ -665,6 +683,14 @@ function rawTextJS(name, t, D, meta) {
 
 async function finish(reason) {
   if (!rec.active) return;
+  // what the camera reports at the end, to see whether exposure or ISO drifted during the recording
+  if (rec.track && rec.track.getSettings && rec.meta.exposure_lock) {
+    try {
+      const se = rec.track.getSettings();
+      const f = (v) => (typeof v === "number" ? +v.toFixed(1) : "?");
+      rec.meta.exposure_lock += ` | at end: mode ${se.exposureMode || "?"}, time ${f(se.exposureTime)}, iso ${f(se.iso)}`;
+    } catch (e) { /* ignore */ }
+  }
   stopAll();
   const D = rec.data;
   rec.phase = "idle";
