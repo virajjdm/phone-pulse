@@ -89,11 +89,16 @@ To change the wording or thresholds, edit `apps_script.gs` in the Sheet and depl
   `app.js` (e.g. "2" → "3") so phones fetch the new Python files instead of cached ones. When you change
   `app.js` or `style.css`, also raise the `?v=` numbers in `index.html`.
 - `apps_script.gs` does not need to go to GitHub; it lives in the Google Sheet.
-- If you change `ppg_beats.py` in `D:\phone_pulse`, copy it here too.
+- `ppg_beats.py` here is the beat-detection library the app runs. In `D:\phone_pulse` the same code is
+  sections 1-8 of `ppg_beats_v7.py`; `ppg_beats_v8.py` is the version under development (not in the app).
 
 ## Using it
 
 - Works best in **Chrome on Android**: the flash and exposure lock are controlled from the page.
+- Camera calibration (from v7.1): exposure is locked at 30 ms (30 fps) and ISO is adjusted until the red
+  brightness is 70-160. If the picture is still too dark at ISO 1600, the exposure is lengthened step by
+  step up to 50 ms (frame rate drops to 20-25 fps) instead of amplifying further. The setting that worked
+  is saved on the phone and re-checked on every reading, so 30 ms returns when there is enough light.
 - On iPhones the flash usually can't be switched on from a web page; use bright light behind the finger.
 - The first visit downloads the analysis engine (~30 MB, from cdn.jsdelivr.net); later visits use the cache.
 - *Analyse a video from the gallery* measures an existing recording (it plays once at normal speed).

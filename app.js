@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "7";
+const APP_VERSION = "7.1";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -411,6 +411,9 @@ const CAL_STORE = "pp_cam_cal_v1";
 const BRIGHT_LO = 70, BRIGHT_HI = 160, BRIGHT_AIM = 105;   // mean red brightness accepted after locking
 const SAT_MAX = 0.10;                                      // share of saturated red pixels accepted
 const ISO_CAP = 1600;                                      // never go above this (noise)
+const EXPOSURE_MAX = 500;   // 50 ms (units of 0.1 ms). Used only when the picture is still too dark at
+                            // ISO_CAP: a longer exposure collects more real light instead of amplifying
+                            // noise, at the cost of frame rate (50 ms allows at most 20 fps).
 
 function cameraKey(tr) {
   let id = "";
@@ -501,31 +504,55 @@ async function lockCamera() {
       }
 
       let m = null;
+      let tNow = t;                     // exposure time in use (may be lengthened below)
       if (caps.iso) {
         const camKey = cameraKey(tr);
         const saved = loadCal(camKey);
-        const useSaved = !TARGET_ISO && saved && Math.abs(saved.exposureTime - t) < 1;
+        const tMax = snapToRange(Math.max(t, EXPOSURE_MAX), caps.exposureTime);
+        // a saved setting is reused if its exposure lies between today's base exposure and the maximum
+        const useSaved = !TARGET_ISO && saved && saved.exposureTime >= t - 1 && saved.exposureTime <= tMax + 1;
         const lo = caps.iso.min, hi = Math.min(caps.iso.max, ISO_CAP);
         const snapIso = (v) => Math.max(lo, Math.min(hi, snapToRange(v, caps.iso)));
         let iso = snapIso(TARGET_ISO || (useSaved ? saved.iso : 200));
+        if (useSaved && Math.abs(saved.exposureTime - t) >= 1) {
+          const ts = snapToRange(saved.exposureTime, caps.exposureTime);
+          try { await apply({ exposureTime: ts }); tNow = ts; } catch (e) { steps.push(`saved exposure ${+ts.toFixed(1)}: ${e.name}`); }
+        }
         const tried = [];
         let ok = false;
-        for (let k = 0; k < 5; k++) {
+        for (let k = 0; k < 7; k++) {
           try { await apply({ iso }); } catch (e) { tried.push(`iso ${iso}: ${e.name}`); break; }
           m = await measureAfter(650);
           ok = m.c <= SAT_MAX && m.r >= BRIGHT_LO && m.r <= BRIGHT_HI;
-          tried.push(`iso ${+iso.toFixed(0)} -> red ${m.r ? m.r.toFixed(0) : "?"}${m.c > SAT_MAX ? ` (${Math.round(100 * m.c)}% saturated)` : ""}`);
+          tried.push(`iso ${+iso.toFixed(0)}${tNow !== t ? ` @ ${+(tNow / 10).toFixed(1)} ms` : ""} -> red ${m.r ? m.r.toFixed(0) : "?"}` +
+            `${m.c > SAT_MAX ? ` (${Math.round(100 * m.c)}% saturated)` : ""}`);
           if (ok || TARGET_ISO) break;
           let factor = BRIGHT_AIM / Math.max(m.r || 1, 1);
           if (m.c > SAT_MAX) factor = Math.min(factor, 0.6);
-          const next = snapIso(iso * Math.max(0.25, Math.min(4, factor)));
-          if (Math.abs(next - iso) < 1) break;          // at the limit of what the phone allows
-          iso = next;
+          factor = Math.max(0.25, Math.min(4, factor));
+          if (factor < 1 && tNow > t + 1) {
+            // too bright with a lengthened exposure: shorten the exposure first (back towards 30 fps)
+            const tNext = snapToRange(Math.max(t, tNow * factor), caps.exposureTime);
+            try { await apply({ exposureTime: tNext }); tNow = tNext; continue; }
+            catch (e) { tried.push(`exposure ${+tNext.toFixed(1)}: ${e.name}`); break; }
+          }
+          const next = snapIso(iso * factor);
+          if (Math.abs(next - iso) >= 1) { iso = next; continue; }
+          if (factor > 1 && tNow < tMax - 1) {
+            // too dark and ISO is at its limit: lengthen the exposure (more light, lower frame rate)
+            const tNext = snapToRange(Math.min(tMax, tNow * factor), caps.exposureTime);
+            if (tNext - tNow < 1) break;
+            try { await apply({ exposureTime: tNext }); tNow = tNext; continue; }
+            catch (e) { tried.push(`exposure ${+tNext.toFixed(1)}: ${e.name}`); break; }
+          }
+          break;                                        // at the limit of what the phone (or the app) allows
         }
-        if (useSaved && tried.length === 1 && ok) steps.push(`iso ${+iso.toFixed(0)} (saved setting reused, red ${m.r.toFixed(0)})`);
+        const reused = useSaved && tried.length === 1 && ok;
+        if (reused) steps.push(`iso ${+iso.toFixed(0)}${tNow !== t ? ` @ ${+(tNow / 10).toFixed(1)} ms` : ""} (saved setting reused, red ${m.r.toFixed(0)})`);
         else steps.push(`iso ${TARGET_ISO ? "fixed by link" : useSaved ? "saved setting out of range, recalibrated" : "calibrated"}: ${tried.join(", ")}`);
+        if (tNow !== t) steps.push(`exposure time ${+tNow.toFixed(1)} in use (${reused ? "saved" : "lengthened: too dark at iso " + (+iso.toFixed(0))})`);
         if (ok && !TARGET_ISO) {
-          saveCal(camKey, { exposureTime: t, iso, red: Math.round(m.r), saved: new Date().toISOString().slice(0, 10) });
+          saveCal(camKey, { exposureTime: tNow, iso, red: Math.round(m.r), saved: new Date().toISOString().slice(0, 10) });
         }
       } else {
         steps.push("iso not offered");
@@ -538,7 +565,7 @@ async function lockCamera() {
         `, iso ${typeof s1.iso === "number" ? +s1.iso.toFixed(0) : "?"}`);
       steps.push(`fps ${fpsBefore ? fpsBefore.toFixed(1) : "?"} -> ${fpsAfter ? fpsAfter.toFixed(1) : "?"}`);
       exposure = s1.exposureMode === "manual" ||
-        (timeOk && typeof s1.exposureTime === "number" && Math.abs(s1.exposureTime - t) <= Math.max(1, 0.05 * t));
+        (timeOk && typeof s1.exposureTime === "number" && Math.abs(s1.exposureTime - tNow) <= Math.max(1, 0.05 * tNow));
 
       // 4. still far too dark (both channels) even at the highest ISO allowed: go back to automatic
       if (exposure && m && (m.r || 0) < 40 && (m.g || 0) < 15) {
