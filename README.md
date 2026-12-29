@@ -95,10 +95,12 @@ To change the wording or thresholds, edit `apps_script.gs` in the Sheet and depl
 ## Using it
 
 - Works best in **Chrome on Android**: the flash and exposure lock are controlled from the page.
-- Camera calibration (from v7.1): exposure is locked at 30 ms (30 fps) and ISO is adjusted until the red
-  brightness is 70-160. If the picture is still too dark at ISO 1600, the exposure is lengthened step by
-  step up to 50 ms (frame rate drops to 20-25 fps) instead of amplifying further. The setting that worked
-  is saved on the phone and re-checked on every reading, so 30 ms returns when there is enough light.
+- Camera calibration (v7.2): exposure is locked at 30 ms (30 fps) and ISO is adjusted until the red
+  brightness is 70-160. If the picture is still too dark at ISO 1600, the exposure is lengthened up to
+  50 ms (20-25 fps); if it is still too bright at the phone's lowest ISO, the exposure is shortened down to
+  3 ms (no frame-rate cost). The setting that worked is saved on the phone and re-checked on every
+  reading. While the camera is being adjusted the screen shows a 'keep your finger steady' message
+  instead of the live pulse trace.
 - On iPhones the flash usually can't be switched on from a web page; use bright light behind the finger.
 - The first visit downloads the analysis engine (~30 MB, from cdn.jsdelivr.net); later visits use the cache.
 - *Analyse a video from the gallery* measures an existing recording (it plays once at normal speed).

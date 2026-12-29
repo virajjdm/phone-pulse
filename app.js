@@ -2,7 +2,7 @@
 // Camera frames -> mean red / green of the centre of each frame -> phone_core.py (Pyodide, in worker.js).
 "use strict";
 
-const APP_VERSION = "7.1";
+const APP_VERSION = "7.2";
 const params = new URLSearchParams(location.search);
 
 // Web-app URL of the Google Apps Script receiver (see README). Leave "" to keep readings on the phone only.
@@ -269,9 +269,33 @@ function liveQuality() {
   return out;
 }
 
+const ADJUST_MSG = ["Please keep your finger and pressure steady…",
+                    "The app is adjusting the camera settings for the best data."];
+
 function drawLive(q) {
   const cv = $("live-canvas");
   const { ctx, w, h } = prep(cv);
+  if (rec.mode === "camera" && rec.phase !== "recording") {
+    // no pulse trace until the camera settings are adjusted: the picture is still changing and the
+    // trace would jump about
+    ctx.fillStyle = "#5b6576";
+    ctx.font = "14px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    const lines = [];
+    for (const para of ADJUST_MSG) {                       // wrap to the canvas width
+      let line = "";
+      for (const word of para.split(" ")) {
+        const test = line ? line + " " + word : word;
+        if (ctx.measureText(test).width > w - 20 && line) { lines.push(line); line = word; }
+        else line = test;
+      }
+      lines.push(line);
+    }
+    const lh = 20, y0 = h / 2 - ((lines.length - 1) * lh) / 2 + 5;
+    lines.forEach((ln, i) => ctx.fillText(ln, w / 2, y0 + i * lh));
+    ctx.textAlign = "start";
+    return;
+  }
   ctx.fillStyle = "#9aa3b2";
   ctx.font = "12px system-ui, sans-serif";
   if (!q || !q.y) {
@@ -414,6 +438,8 @@ const ISO_CAP = 1600;                                      // never go above thi
 const EXPOSURE_MAX = 500;   // 50 ms (units of 0.1 ms). Used only when the picture is still too dark at
                             // ISO_CAP: a longer exposure collects more real light instead of amplifying
                             // noise, at the cost of frame rate (50 ms allows at most 20 fps).
+const EXPOSURE_MIN = 30;    // 3 ms. Used only when the picture is still too bright at the phone's lowest
+                            // ISO: a shorter exposure darkens the picture with no cost to frame rate.
 
 function cameraKey(tr) {
   let id = "";
@@ -509,8 +535,9 @@ async function lockCamera() {
         const camKey = cameraKey(tr);
         const saved = loadCal(camKey);
         const tMax = snapToRange(Math.max(t, EXPOSURE_MAX), caps.exposureTime);
-        // a saved setting is reused if its exposure lies between today's base exposure and the maximum
-        const useSaved = !TARGET_ISO && saved && saved.exposureTime >= t - 1 && saved.exposureTime <= tMax + 1;
+        const tMin = snapToRange(Math.min(t, EXPOSURE_MIN), caps.exposureTime);
+        // a saved setting is reused if its exposure lies within the range the app may use
+        const useSaved = !TARGET_ISO && saved && saved.exposureTime >= tMin - 1 && saved.exposureTime <= tMax + 1;
         const lo = caps.iso.min, hi = Math.min(caps.iso.max, ISO_CAP);
         const snapIso = (v) => Math.max(lo, Math.min(hi, snapToRange(v, caps.iso)));
         let iso = snapIso(TARGET_ISO || (useSaved ? saved.iso : 200));
@@ -520,7 +547,14 @@ async function lockCamera() {
         }
         const tried = [];
         let ok = false;
-        for (let k = 0; k < 7; k++) {
+        // Order of adjustments (exposure time t = 30 ms normally):
+        //   too bright: exposure back down to t if it was lengthened -> lower ISO -> exposure below t (min 3 ms)
+        //   too dark  : exposure back up to t if it was shortened   -> raise ISO -> exposure above t (max 50 ms)
+        const setTime = async (tNext) => {
+          try { await apply({ exposureTime: tNext }); tNow = tNext; return true; }
+          catch (e) { tried.push(`exposure ${+tNext.toFixed(1)}: ${e.name}`); return false; }
+        };
+        for (let k = 0; k < 8; k++) {
           try { await apply({ iso }); } catch (e) { tried.push(`iso ${iso}: ${e.name}`); break; }
           m = await measureAfter(650);
           ok = m.c <= SAT_MAX && m.r >= BRIGHT_LO && m.r <= BRIGHT_HI;
@@ -530,27 +564,36 @@ async function lockCamera() {
           let factor = BRIGHT_AIM / Math.max(m.r || 1, 1);
           if (m.c > SAT_MAX) factor = Math.min(factor, 0.6);
           factor = Math.max(0.25, Math.min(4, factor));
-          if (factor < 1 && tNow > t + 1) {
-            // too bright with a lengthened exposure: shorten the exposure first (back towards 30 fps)
-            const tNext = snapToRange(Math.max(t, tNow * factor), caps.exposureTime);
-            try { await apply({ exposureTime: tNext }); tNow = tNext; continue; }
-            catch (e) { tried.push(`exposure ${+tNext.toFixed(1)}: ${e.name}`); break; }
+          if (factor < 1) {                                       // too bright
+            if (tNow > t + 1) {                                   // 1. undo a lengthened exposure first
+              if (await setTime(snapToRange(Math.max(t, tNow * factor), caps.exposureTime))) continue;
+              break;
+            }
+            const next = snapIso(iso * factor);                   // 2. lower ISO
+            if (iso - next >= 1) { iso = next; continue; }
+            if (tNow > tMin + 1) {                                // 3. ISO at its lowest: shorten the exposure
+              if (await setTime(snapToRange(Math.max(tMin, tNow * factor), caps.exposureTime))) continue;
+            }
+            break;
+          } else {                                                // too dark
+            if (tNow < t - 1) {                                   // 1. undo a shortened exposure first
+              if (await setTime(snapToRange(Math.min(t, tNow * factor), caps.exposureTime))) continue;
+              break;
+            }
+            const next = snapIso(iso * factor);                   // 2. raise ISO
+            if (next - iso >= 1) { iso = next; continue; }
+            if (tNow < tMax - 1) {                                // 3. ISO at its limit: lengthen the exposure
+              const tNext = snapToRange(Math.min(tMax, tNow * factor), caps.exposureTime);
+              if (tNext - tNow >= 1 && await setTime(tNext)) continue;
+            }
+            break;                                                // at the limit of what the phone (or the app) allows
           }
-          const next = snapIso(iso * factor);
-          if (Math.abs(next - iso) >= 1) { iso = next; continue; }
-          if (factor > 1 && tNow < tMax - 1) {
-            // too dark and ISO is at its limit: lengthen the exposure (more light, lower frame rate)
-            const tNext = snapToRange(Math.min(tMax, tNow * factor), caps.exposureTime);
-            if (tNext - tNow < 1) break;
-            try { await apply({ exposureTime: tNext }); tNow = tNext; continue; }
-            catch (e) { tried.push(`exposure ${+tNext.toFixed(1)}: ${e.name}`); break; }
-          }
-          break;                                        // at the limit of what the phone (or the app) allows
         }
         const reused = useSaved && tried.length === 1 && ok;
         if (reused) steps.push(`iso ${+iso.toFixed(0)}${tNow !== t ? ` @ ${+(tNow / 10).toFixed(1)} ms` : ""} (saved setting reused, red ${m.r.toFixed(0)})`);
         else steps.push(`iso ${TARGET_ISO ? "fixed by link" : useSaved ? "saved setting out of range, recalibrated" : "calibrated"}: ${tried.join(", ")}`);
-        if (tNow !== t) steps.push(`exposure time ${+tNow.toFixed(1)} in use (${reused ? "saved" : "lengthened: too dark at iso " + (+iso.toFixed(0))})`);
+        if (tNow !== t) steps.push(`exposure time ${+tNow.toFixed(1)} in use (${reused ? "saved"
+          : tNow > t ? "lengthened: too dark at iso " + (+iso.toFixed(0)) : "shortened: too bright at lowest iso " + (+iso.toFixed(0))})`);
         if (ok && !TARGET_ISO) {
           saveCal(camKey, { exposureTime: tNow, iso, red: Math.round(m.r), saved: new Date().toISOString().slice(0, 10) });
         }
@@ -684,10 +727,10 @@ async function beginRecording() {
   if (rec.phase !== "positioning") return;
   rec.phase = "locking";
   $("btn-rec-now").hidden = true;
-  $("rec-phase").textContent = "Locking exposure…";
+  $("rec-phase").textContent = "Adjusting camera…";
   const lock = await lockCamera();
   if (!rec.active) return;
-  $("rec-phase").textContent = "Settling…";
+  $("rec-phase").textContent = "Adjusting camera…";
   await waitSteady();
   if (!rec.active) return;
   rec.meta.exposure_lock = lock;
@@ -708,7 +751,8 @@ function uiTick() {
   drawLive(q);
   if (q && Number.isFinite(q.fps)) setBadge("badge-fps", q.fps.toFixed(0) + " fps", q.fps >= 24 ? "ok" : "no");
   video.classList.toggle("good", !!(q && q.pulse));
-  $("rec-hr").textContent = q && q.hr && q.pulse ? `≈ ${Math.round(q.hr)} bpm` : "";
+  const adjusting = rec.mode === "camera" && rec.phase !== "recording";   // no live numbers while adjusting
+  $("rec-hr").textContent = q && q.hr && q.pulse && !adjusting ? `≈ ${Math.round(q.hr)} bpm` : "";
 
   const nowS = performance.now() / 1000;
   if (rec.mode === "file") {
